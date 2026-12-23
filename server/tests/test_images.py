@@ -1,9 +1,13 @@
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import pytest
 
+from app.db.session import get_db
 from app.main import app
+from app.models.image import Image
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
 JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
@@ -11,10 +15,83 @@ GIF_BYTES = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x0
 WEBP_BYTES = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x10\x00\x00\x9d\x01\x2a"
 
 
+class FakeSession:
+    """Minimal in-memory stand-in for SQLAlchemy Session used by unit tests."""
+
+    def __init__(self, fail_commit: bool = False) -> None:
+        self.rows: list[Image] = []
+        self._pending: list[Image] = []
+        self._to_delete: list[Image] = []
+        self.fail_commit = fail_commit
+        self.rolled_back = False
+
+    def add(self, obj: Image) -> None:
+        self._pending.append(obj)
+
+    def delete(self, obj: Image) -> None:
+        self._to_delete.append(obj)
+
+    def commit(self) -> None:
+        if self.fail_commit:
+            raise RuntimeError("simulated DB failure")
+        for obj in self._pending:
+            if obj.id is None:
+                obj.id = uuid4()
+            if obj.analysis_status is None:
+                obj.analysis_status = "pending"
+            if obj.created_at is None:
+                obj.created_at = datetime.now(timezone.utc)
+            self.rows.append(obj)
+        self._pending.clear()
+        for obj in self._to_delete:
+            if obj in self.rows:
+                self.rows.remove(obj)
+        self._to_delete.clear()
+
+    def rollback(self) -> None:
+        self._pending.clear()
+        self._to_delete.clear()
+        self.rolled_back = True
+
+    def refresh(self, obj: Image) -> None:
+        pass
+
+    def scalars(self, _stmt):
+        ordered = sorted(self.rows, key=lambda r: r.created_at, reverse=True)
+
+        class _Result:
+            def all(self_inner):
+                return ordered
+
+        return _Result()
+
+    def scalar(self, stmt):
+        storage_key = stmt.compile().params.get("storage_key_1")
+        for row in self.rows:
+            if row.storage_key == storage_key:
+                return row
+        return None
+
+
 @pytest.fixture
-def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def fake_db() -> FakeSession:
+    return FakeSession()
+
+
+@pytest.fixture
+def client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_db: FakeSession
+) -> TestClient:
     monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
-    return TestClient(app)
+
+    def _override_get_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_list_images_initially_empty(client: TestClient) -> None:
@@ -23,7 +100,9 @@ def test_list_images_initially_empty(client: TestClient) -> None:
     assert response.json() == {"count": 0, "images": []}
 
 
-def test_upload_and_retrieve_image_collection(client: TestClient) -> None:
+def test_upload_and_retrieve_image_collection(
+    client: TestClient, fake_db: FakeSession
+) -> None:
     upload_resp = client.post(
         "/images",
         files=[
@@ -37,6 +116,9 @@ def test_upload_and_retrieve_image_collection(client: TestClient) -> None:
     payload = upload_resp.json()
     assert payload["count"] == 4
     assert len(payload["images"]) == 4
+    assert len(fake_db.rows) == 4
+    assert all(img["url"] == f"/images/{img['filename']}" for img in payload["images"])
+    assert all(img["analysis_status"] == "pending" for img in payload["images"])
 
     list_resp = client.get("/images")
     assert list_resp.status_code == 200
@@ -49,7 +131,9 @@ def test_upload_and_retrieve_image_collection(client: TestClient) -> None:
     assert file_resp.headers["content-type"].startswith(first["content_type"])
 
 
-def test_get_and_delete_uploaded_image(client: TestClient) -> None:
+def test_get_and_delete_uploaded_image(
+    client: TestClient, fake_db: FakeSession
+) -> None:
     upload_resp = client.post(
         "/images",
         files=[("files", ("sample.png", PNG_BYTES, "image/png"))],
@@ -64,9 +148,33 @@ def test_get_and_delete_uploaded_image(client: TestClient) -> None:
     delete_resp = client.delete(item["url"])
     assert delete_resp.status_code == 200
     assert delete_resp.json() == {"deleted": item["filename"]}
+    assert fake_db.rows == []
 
     after_delete = client.get(item["url"])
     assert after_delete.status_code == 404
+
+
+def test_upload_cleans_up_files_on_db_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    failing_db = FakeSession(fail_commit=True)
+
+    def _override_get_db():
+        yield failing_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        test_client = TestClient(app, raise_server_exceptions=False)
+        resp = test_client.post(
+            "/images",
+            files=[("files", ("sample.png", PNG_BYTES, "image/png"))],
+        )
+        assert resp.status_code == 500
+        assert failing_db.rolled_back is True
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def test_rejects_invalid_and_oversized_uploads(
@@ -101,3 +209,5 @@ def test_rejects_invalid_and_oversized_uploads(
 def test_rejects_missing_or_traversal_filename(client: TestClient) -> None:
     assert client.get("/images/nonexistent.png").status_code == 404
     assert client.get("/images/..%5Cmain.py").status_code == 400
+    assert client.delete("/images/nonexistent.png").status_code == 404
+    assert client.delete("/images/..%5Cmain.py").status_code == 400

@@ -1,9 +1,13 @@
+from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 try:
+    from app.db.session import get_db
     from app.helpers.images import (
         ALLOWED_EXTENSIONS,
         ImageCollectionResponse,
@@ -14,7 +18,9 @@ try:
         resolve_safe_path,
         validate_upload,
     )
+    from app.models.image import Image
 except ModuleNotFoundError:
+    from db.session import get_db
     from helpers.images import (
         ALLOWED_EXTENSIONS,
         ImageCollectionResponse,
@@ -25,6 +31,7 @@ except ModuleNotFoundError:
         resolve_safe_path,
         validate_upload,
     )
+    from models.image import Image
 
 router = APIRouter(prefix="/images", tags=["images"])
 
@@ -39,8 +46,9 @@ async def upload_images(
         ...,
         description="One or more image files (.jpg, .jpeg, .png, .webp, .gif)",
     ),
+    db: Session = Depends(get_db),
 ) -> ImageCollectionResponse:
-    """Upload one or more images to local storage and return their metadata."""
+    """Upload one or more images to local storage and persist metadata in Postgres."""
     if not files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -48,7 +56,7 @@ async def upload_images(
         )
 
     max_bytes = get_max_image_size_bytes()
-    validated: list[tuple[str, str, bytes]] = []
+    validated: list[tuple[str, str, str, str, bytes]] = []
     for file in files:
         try:
             validated.append(await validate_upload(file, max_bytes))
@@ -56,27 +64,45 @@ async def upload_images(
             await file.close()
 
     upload_dir = get_upload_dir()
-    saved_items: list[ImageMetadata] = []
-    for ext, safe_stem, data in validated:
-        stored_name = f"{uuid4().hex}_{safe_stem}{ext}"
-        target_path = upload_dir / stored_name
-        target_path.write_bytes(data)
-        saved_items.append(build_metadata(target_path))
+    written_paths: list[Path] = []
+    records: list[Image] = []
 
+    try:
+        for ext, safe_stem, original_name, mime_type, data in validated:
+            stored_name = f"{uuid4().hex}_{safe_stem}{ext}"
+            target_path = upload_dir / stored_name
+            target_path.write_bytes(data)
+            written_paths.append(target_path)
+
+            record = Image(
+                storage_key=stored_name,
+                original_name=original_name,
+                url=f"/images/{stored_name}",
+                content_type=mime_type,
+                size_bytes=len(data),
+            )
+            db.add(record)
+            records.append(record)
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        for path in written_paths:
+            path.unlink(missing_ok=True)
+        raise
+
+    for record in records:
+        db.refresh(record)
+
+    saved_items: list[ImageMetadata] = [build_metadata(record) for record in records]
     return ImageCollectionResponse(count=len(saved_items), images=saved_items)
 
 
 @router.get("", response_model=ImageCollectionResponse)
-def list_images() -> ImageCollectionResponse:
+def list_images(db: Session = Depends(get_db)) -> ImageCollectionResponse:
     """Return the collection of uploaded images sorted from newest to oldest."""
-    upload_dir = get_upload_dir()
-    image_paths = [
-        p
-        for p in upload_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in ALLOWED_EXTENSIONS
-    ]
-    image_paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    items = [build_metadata(path) for path in image_paths]
+    records = db.scalars(select(Image).order_by(Image.created_at.desc())).all()
+    items = [build_metadata(record) for record in records]
     return ImageCollectionResponse(count=len(items), images=items)
 
 
@@ -89,8 +115,40 @@ def get_image(filename: str) -> FileResponse:
 
 
 @router.delete("/{filename}")
-def delete_image(filename: str) -> dict[str, str]:
-    """Delete an uploaded image from local storage."""
-    file_path = resolve_safe_path(get_upload_dir(), filename)
-    file_path.unlink()
+def delete_image(filename: str, db: Session = Depends(get_db)) -> dict[str, str]:
+    """Delete an uploaded image from Postgres and local storage."""
+    if (
+        not filename
+        or Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image filename.",
+        )
+
+    record = db.scalar(select(Image).where(Image.storage_key == filename))
+    upload_dir = get_upload_dir()
+    resolved_dir = upload_dir.resolve()
+    target = (resolved_dir / filename).resolve()
+    if target.parent != resolved_dir:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image filename.",
+        )
+
+    if record is None and not target.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Image not found.",
+        )
+
+    if record is not None:
+        db.delete(record)
+        db.commit()
+
+    if target.is_file():
+        target.unlink()
+
     return {"deleted": filename}

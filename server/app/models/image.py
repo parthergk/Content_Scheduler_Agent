@@ -16,6 +16,7 @@ class Image(Base):
     )
     storage_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
     content_type: Mapped[str] = mapped_column(String(100), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
 

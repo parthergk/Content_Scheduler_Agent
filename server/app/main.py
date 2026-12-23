@@ -1,13 +1,17 @@
 import os
+from pathlib import Path
+import sys
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-try:
-    from app.routers.images import router as images_router
-except ModuleNotFoundError:
-    from routers.images import router as images_router
+# Ensure `app.*` imports work whether launched from `server/` or `server/app/`.
+SERVER_DIR = str(Path(__file__).resolve().parent.parent)
+if SERVER_DIR not in sys.path:
+    sys.path.insert(0, SERVER_DIR)
+
+from app.routers.images import router as images_router  # noqa: E402
 
 load_dotenv()
 

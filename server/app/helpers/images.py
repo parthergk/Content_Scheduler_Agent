@@ -1,10 +1,15 @@
-from datetime import datetime, timezone
+from datetime import datetime
 import os
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
+from uuid import UUID
 
 from fastapi import HTTPException, UploadFile, status
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from app.models.image import Image
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
 
@@ -20,10 +25,15 @@ ALLOWED_EXTENSIONS: dict[str, str] = {
 class ImageMetadata(BaseModel):
     """Metadata describing a stored image asset."""
 
+    id: UUID
     filename: str
+    original_name: str
     url: str
     content_type: str
     size_bytes: int
+    analysis_status: str
+    base_description: str | None = None
+    analysis_error: str | None = None
     created_at: datetime
 
 
@@ -76,7 +86,9 @@ def sanitize_stem(filename: str) -> str:
     return cleaned[:50] or "image"
 
 
-async def validate_upload(file: UploadFile, max_bytes: int) -> tuple[str, str, bytes]:
+async def validate_upload(
+    file: UploadFile, max_bytes: int
+) -> tuple[str, str, str, str, bytes]:
     """Validate extension, declared MIME type, size limit, and magic bytes."""
     if not file.filename:
         raise HTTPException(
@@ -129,19 +141,22 @@ async def validate_upload(file: UploadFile, max_bytes: int) -> tuple[str, str, b
             detail=f"File '{file.filename}' is not a valid {expected_type} image.",
         )
 
-    return ext, sanitize_stem(file.filename), data
+    return ext, sanitize_stem(file.filename), file.filename, detected_type, data
 
 
-def build_metadata(path: Path) -> ImageMetadata:
-    """Create an ImageMetadata record from a stored image path."""
-    stat = path.stat()
-    media_type = ALLOWED_EXTENSIONS[path.suffix.lower()]
+def build_metadata(image: "Image") -> ImageMetadata:
+    """Create an ImageMetadata response record from an Image DB model."""
     return ImageMetadata(
-        filename=path.name,
-        url=f"/images/{path.name}",
-        content_type=media_type,
-        size_bytes=stat.st_size,
-        created_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
+        id=image.id,
+        filename=image.storage_key,
+        original_name=image.original_name,
+        url=image.url,
+        content_type=image.content_type,
+        size_bytes=image.size_bytes,
+        analysis_status=image.analysis_status,
+        base_description=image.base_description,
+        analysis_error=image.analysis_error,
+        created_at=image.created_at,
     )
 
 
