@@ -64,15 +64,15 @@ async def upload_images(
             await file.close()
 
     upload_dir = get_upload_dir()
-    written_paths: list[Path] = []
-    records: list[Image] = []
+    saved_images: list[Image] = []
+    written_path: list[Path] = []
 
     try:
         for ext, safe_stem, original_name, mime_type, data in validated:
             stored_name = f"{uuid4().hex}_{safe_stem}{ext}"
             target_path = upload_dir / stored_name
             target_path.write_bytes(data)
-            written_paths.append(target_path)
+            written_path.append(target_path)
 
             record = Image(
                 storage_key=stored_name,
@@ -82,20 +82,19 @@ async def upload_images(
                 size_bytes=len(data),
             )
             db.add(record)
-            records.append(record)
-
+            saved_images.append(record)
         db.commit()
+
+
     except Exception:
         db.rollback()
-        for path in written_paths:
+        for path in written_path:
             path.unlink(missing_ok=True)
         raise
-
-    for record in records:
-        db.refresh(record)
-
-    saved_items: list[ImageMetadata] = [build_metadata(record) for record in records]
-    return ImageCollectionResponse(count=len(saved_items), images=saved_items)
+    for item in saved_images:
+        db.refresh(item)
+    images = [build_metadata(item) for item in saved_images]
+    return ImageCollectionResponse(count=len(images), images=images)
 
 
 @router.get("", response_model=ImageCollectionResponse)
