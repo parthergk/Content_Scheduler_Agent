@@ -10,5 +10,6 @@ class Settings(BaseSettings):
         extra="ignore"
     )
     DATABASE_URL: str
+    REDIS_URL: str
 
 settings = Settings()

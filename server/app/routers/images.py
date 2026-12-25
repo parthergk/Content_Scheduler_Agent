@@ -6,6 +6,8 @@ from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.worker.tasks import analyze_image
+
 try:
     from app.db.session import get_db
     from app.helpers.images import (
@@ -93,6 +95,8 @@ async def upload_images(
         raise
     for item in saved_images:
         db.refresh(item)
+        analyze_image.delay(item.storage_key)
+        
     images = [build_metadata(item) for item in saved_images]
     return ImageCollectionResponse(count=len(images), images=images)
 
