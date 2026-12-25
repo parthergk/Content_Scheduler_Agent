@@ -1,5 +1,7 @@
-import ssl 
+import ssl
+
 from celery import Celery
+
 from app.core.config import settings
 
 celery_app = Celery(
@@ -16,5 +18,8 @@ celery_app.conf.update(
     accept_content=["json"],
     timezone="UTC",
     enable_utc=True,
-    broker_connection_retry_on_startup=True
+    broker_connection_retry_on_startup=True,
+    broker_connection_timeout=10,
+    task_acks_late=True,
+    worker_prefetch_multiplier=1,
 )

@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -36,6 +37,7 @@ except ModuleNotFoundError:
     from models.image import Image
 
 router = APIRouter(prefix="/images", tags=["images"])
+logger = logging.getLogger(__name__)
 
 
 @router.post(
@@ -95,7 +97,11 @@ async def upload_images(
         raise
     for item in saved_images:
         db.refresh(item)
-        analyze_image.delay(item.storage_key)
+        try:
+            analyze_image.delay(str(item.id))
+        except Exception:
+            # File and DB row are already committed; keep upload successful for retry.
+            logger.exception("Failed to enqueue analyze_image for image_id=%s", item.id)
         
     images = [build_metadata(item) for item in saved_images]
     return ImageCollectionResponse(count=len(images), images=images)

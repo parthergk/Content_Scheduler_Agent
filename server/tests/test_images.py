@@ -79,8 +79,21 @@ def fake_db() -> FakeSession:
 
 
 @pytest.fixture
+def enqueued_ids(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "app.routers.images.analyze_image.delay",
+        lambda image_id: calls.append(image_id),
+    )
+    return calls
+
+
+@pytest.fixture
 def client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_db: FakeSession
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_db: FakeSession,
+    enqueued_ids: list[str],
 ) -> TestClient:
     monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
 
@@ -101,7 +114,7 @@ def test_list_images_initially_empty(client: TestClient) -> None:
 
 
 def test_upload_and_retrieve_image_collection(
-    client: TestClient, fake_db: FakeSession
+    client: TestClient, fake_db: FakeSession, enqueued_ids: list[str]
 ) -> None:
     upload_resp = client.post(
         "/images",
@@ -117,6 +130,7 @@ def test_upload_and_retrieve_image_collection(
     assert payload["count"] == 4
     assert len(payload["images"]) == 4
     assert len(fake_db.rows) == 4
+    assert enqueued_ids == [img["id"] for img in payload["images"]]
     assert all(img["url"] == f"/images/{img['filename']}" for img in payload["images"])
     assert all(img["analysis_status"] == "pending" for img in payload["images"])
 
@@ -155,7 +169,7 @@ def test_get_and_delete_uploaded_image(
 
 
 def test_upload_cleans_up_files_on_db_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enqueued_ids: list[str]
 ) -> None:
     monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
     failing_db = FakeSession(fail_commit=True)
@@ -173,8 +187,87 @@ def test_upload_cleans_up_files_on_db_failure(
         assert resp.status_code == 500
         assert failing_db.rolled_back is True
         assert list(tmp_path.iterdir()) == []
+        assert enqueued_ids == []
     finally:
         app.dependency_overrides.pop(get_db, None)
+
+
+def test_upload_succeeds_even_if_enqueue_fails(
+    client: TestClient, fake_db: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _broken_delay(_image_id: str) -> None:
+        raise RuntimeError("Redis temporarily unavailable")
+
+    monkeypatch.setattr("app.routers.images.analyze_image.delay", _broken_delay)
+
+    resp = client.post(
+        "/images",
+        files=[("files", ("sample.png", PNG_BYTES, "image/png"))],
+    )
+    assert resp.status_code == 201
+    assert resp.json()["count"] == 1
+    assert len(fake_db.rows) == 1
+    assert resp.json()["images"][0]["analysis_status"] == "pending"
+
+
+def test_analyze_image_loads_bytes_and_calls_analyze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.worker import tasks
+
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    storage_key = "abc123_sample.png"
+    (tmp_path / storage_key).write_bytes(PNG_BYTES)
+
+    record_id = uuid4()
+    fake_record = Image(
+        id=record_id,
+        storage_key=storage_key,
+        original_name="sample.png",
+        url=f"/images/{storage_key}",
+        content_type="image/png",
+        size_bytes=len(PNG_BYTES),
+        analysis_status="pending",
+    )
+
+    class _FakeCtxSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, model, pk):
+            assert model is Image
+            return fake_record if pk == record_id else None
+
+        def commit(self):
+            pass
+
+    received: list[bytes] = []
+    monkeypatch.setattr(tasks, "SessionLocal", _FakeCtxSession)
+    monkeypatch.setattr(tasks, "analyze", lambda img: received.append(img))
+
+    tasks.analyze_image(str(record_id))
+    assert received == [PNG_BYTES]
+
+    # Invalid UUID exits cleanly without calling analyze.
+    tasks.analyze_image("not-a-uuid")
+    assert len(received) == 1
+
+    # Already-ready records should skip loading/analyzing.
+    fake_record.analysis_status = "ready"
+    tasks.analyze_image(str(record_id))
+    assert len(received) == 1
+
+    # Missing file on disk marks record failed without crashing.
+    fake_record.analysis_status = "pending"
+    (tmp_path / storage_key).unlink()
+    tasks.analyze_image(str(record_id))
+    assert len(received) == 1
+    assert fake_record.analysis_status == "failed"
+    assert fake_record.analysis_error is not None
+    assert storage_key in fake_record.analysis_error
 
 
 def test_rejects_invalid_and_oversized_uploads(
